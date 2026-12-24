@@ -1,0 +1,1257 @@
+--- /dev/null
++++ gdb/amd64-dfly-nat.c
+@@ -0,0 +1,233 @@
++/* Native-dependent code for DragonFly/amd64.
++
++   Copyright (C) 2003-2019 Free Software Foundation, Inc.
++
++   This file is part of GDB.
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
++
++#include "gdbthread.h"
++#include "inferior.h"
++#include "elf-bfd.h"
++
++#include <signal.h>
++#include <sys/types.h>
++#include <sys/param.h>
++#include <sys/user.h>
++#include <sys/procfs.h>
++#include <sys/ptrace.h>
++#include <sys/sysctl.h>
++#include <machine/reg.h>
++#include <machine/segments.h>
++#include <machine/sigframe.h>
++
++#include "dfly-nat.h"
++#include "amd64-tdep.h"
++#include "amd64-nat.h"
++#include "amd64-bsd-nat.h"
++#include "gdbsupport/x86-xstate.h"
++
++class amd64_dfly_nat_target final
++  : public amd64_bsd_nat_target<dfly_nat_target>
++{
++public:
++  const struct target_desc *read_description () override;
++  int can_use_hw_breakpoint (enum bptype, int, int) override;
++  bool stopped_by_watchpoint () override;
++  std::vector<CORE_ADDR> stopped_data_addresses () override;
++  gdb::unique_xmalloc_ptr<char> make_corefile_notes (bfd *, int *) override;
++};
++
++static amd64_dfly_nat_target the_amd64_dfly_nat_target;
++
++/* Offset in `struct reg' where MEMBER is stored.  */
++#define REG_OFFSET(member) offsetof (struct reg, member)
++
++/* At amd64dfly64_r_reg_offset[REGNUM] you'll find the offset in
++   `struct reg' location where the GDB register REGNUM is stored.
++   Unsupported registers are marked with `-1'.  */
++static int amd64dfly64_r_reg_offset[] =
++{
++  REG_OFFSET (r_rax),
++  REG_OFFSET (r_rbx),
++  REG_OFFSET (r_rcx),
++  REG_OFFSET (r_rdx),
++  REG_OFFSET (r_rsi),
++  REG_OFFSET (r_rdi),
++  REG_OFFSET (r_rbp),
++  REG_OFFSET (r_rsp),
++  REG_OFFSET (r_r8),
++  REG_OFFSET (r_r9),
++  REG_OFFSET (r_r10),
++  REG_OFFSET (r_r11),
++  REG_OFFSET (r_r12),
++  REG_OFFSET (r_r13),
++  REG_OFFSET (r_r14),
++  REG_OFFSET (r_r15),
++  REG_OFFSET (r_rip),
++  REG_OFFSET (r_rflags),
++  REG_OFFSET (r_cs),
++  REG_OFFSET (r_ss),
++  -1,
++  -1,
++  -1,
++  -1
++};
++
++static_assert (offsetof (struct sigframe, sf_uc) == 64);
++static_assert (offsetof (ucontext_t, uc_mcontext) == 64);
++static_assert (offsetof (mcontext_t, mc_rdi) == 8);
++
++const struct target_desc *
++amd64_dfly_nat_target::read_description ()
++{
++  struct reg regs;
++  if (ptrace (PT_GETREGS, inferior_ptid.pid (),
++	      (PTRACE_TYPE_ARG3) &regs, 0) == -1)
++    perror_with_name (_("Couldn't get registers"));
++  if (regs.r_cs != GSEL (GUCODE_SEL, SEL_UPL))
++    error (_("Only native amd64 DragonFly inferiors are supported"));
++
++  return amd64_target_description (X86_XSTATE_SSE_MASK, true);
++}
++
++#ifdef HAVE_PT_GETDBREGS
++/* The vkernel advertises the ptrace request numbers in userland headers,
++   but its debug-register handlers return ENOSYS.  */
++static bool
++dfly_vkernel_p ()
++{
++  char guest[32] = {};
++  size_t len = sizeof (guest);
++  return (sysctlbyname ("kern.vmm_guest", guest, &len, nullptr, 0) == 0
++	  && len == sizeof ("vkernel")
++	  && memcmp (guest, "vkernel", len) == 0);
++}
++#endif
++
++int
++amd64_dfly_nat_target::can_use_hw_breakpoint (enum bptype type, int count,
++					     int other)
++{
++#ifdef HAVE_PT_GETDBREGS
++  if (!dfly_vkernel_p ())
++    return x86_can_use_hw_breakpoint (type, count, other);
++#endif
++  return 0;
++}
++
++bool
++amd64_dfly_nat_target::stopped_by_watchpoint ()
++{
++#ifdef HAVE_PT_GETDBREGS
++  if (!dfly_vkernel_p ())
++    return x86_stopped_by_watchpoint ();
++#endif
++  return false;
++}
++
++std::vector<CORE_ADDR>
++amd64_dfly_nat_target::stopped_data_addresses ()
++{
++#ifdef HAVE_PT_GETDBREGS
++  if (!dfly_vkernel_p ())
++    return amd64_bsd_nat_target<dfly_nat_target>::stopped_data_addresses ();
++#endif
++  return {};
++}
++
++gdb::unique_xmalloc_ptr<char>
++amd64_dfly_nat_target::make_corefile_notes (bfd *obfd, int *note_size)
++{
++  static_assert (sizeof (prstatus_t) == 248);
++  static_assert (offsetof (prstatus_t, pr_reg) == 48);
++  static_assert (sizeof (gregset_t) == 200);
++  static_assert (sizeof (prfpregset_t) == 512);
++  static_assert (sizeof (prpsinfo_t) == 120);
++  static_assert (offsetof (prpsinfo_t, pr_psargs) == 33);
++
++  const pid_t pid = inferior_ptid.pid ();
++  int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_FLAG_LWP, pid };
++  struct kinfo_proc kp = {};
++  size_t len = 0;
++  if (sysctl (mib, 4, nullptr, &len, nullptr, 0) == -1)
++    perror_with_name (_("Couldn't enumerate DragonFly LWPs"));
++  if (len != sizeof (kp))
++    error (_("DragonFly gcore requires a single-LWP inferior"));
++  if (sysctl (mib, 4, &kp, &len, nullptr, 0) == -1)
++    perror_with_name (_("Couldn't read DragonFly LWP information"));
++  if (len != sizeof (kp) || kp.kp_nthreads != 1 || kp.kp_lwp.kl_tid <= 0)
++    error (_("DragonFly gcore requires a single-LWP inferior"));
++
++  warning (_("DragonFly gcore cannot honor MAP_NOCORE or MADV_NOCORE"));
++
++  prstatus_t status = {};
++  prfpregset_t fpregs = {};
++  status.pr_version = PRSTATUS_VERSION;
++  status.pr_statussz = sizeof (status);
++  status.pr_gregsetsz = sizeof (status.pr_reg);
++  status.pr_fpregsetsz = sizeof (fpregs);
++  size_t osrel_len = sizeof (status.pr_osreldate);
++  sysctlbyname ("kern.osreldate", &status.pr_osreldate, &osrel_len,
++		nullptr, 0);
++  status.pr_cursig = gdb_signal_to_host (inferior_thread ()->stop_signal ());
++  status.pr_pid = kp.kp_lwp.kl_tid;
++  if (ptrace (PT_GETREGS, pid, (PTRACE_TYPE_ARG3) &status.pr_reg, 0) == -1)
++    perror_with_name (_("Couldn't get registers"));
++  if (ptrace (PT_GETFPREGS, pid, (PTRACE_TYPE_ARG3) &fpregs, 0) == -1)
++    perror_with_name (_("Couldn't get floating-point registers"));
++
++  prpsinfo_t psinfo = {};
++  psinfo.pr_version = PRPSINFO_VERSION;
++  psinfo.pr_psinfosz = sizeof (psinfo);
++  xsnprintf (psinfo.pr_fname, sizeof (psinfo.pr_fname), "%s", kp.kp_comm);
++  std::string command = psinfo.pr_fname;
++  const auto &args = current_inferior ()->args ();
++  if (!args.empty ())
++    command += ' ' + args;
++  /* Like the kernel, truncate the command to fit the note.  */
++  memcpy (psinfo.pr_psargs, command.data (),
++	  std::min (command.size (), sizeof (psinfo.pr_psargs) - 1));
++
++  elf_elfheader (obfd)->e_ident[EI_OSABI] = ELFOSABI_NONE;
++  gdb::unique_xmalloc_ptr<char> notes;
++  auto append = [&] (int type, const auto &desc)
++    {
++      char *next = elfcore_write_note (obfd, notes.get (), note_size,
++				       "CORE", type, &desc, sizeof (desc));
++      if (next == nullptr)
++	error (_("Couldn't write DragonFly ELF core note"));
++      notes.release ();
++      notes.reset (next);
++    };
++  append (NT_PRPSINFO, psinfo);
++  append (NT_PRSTATUS, status);
++  append (NT_FPREGSET, fpregs);
++  return notes;
++}
++
++INIT_GDB_FILE (amd64dfly_nat)
++{
++  amd64_native_gregset64_reg_offset = amd64dfly64_r_reg_offset;
++  add_inf_child_target (&the_amd64_dfly_nat_target);
++
++  struct kinfo_sigtramp kst = {};
++  size_t len = sizeof (kst);
++  int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_SIGTRAMP };
++  if (sysctl (mib, 3, &kst, &len, nullptr, 0) == 0 && len == sizeof (kst))
++    {
++      amd64dfly_sigtramp_start_addr = (uintptr_t) kst.ksigtramp_start;
++      amd64dfly_sigtramp_end_addr = (uintptr_t) kst.ksigtramp_end;
++    }
++}
+--- /dev/null
++++ gdb/amd64-dfly-tdep.c
+@@ -0,0 +1,193 @@
++/* Target-dependent code for DragonFly/amd64.
++
++   Copyright (C) 2003-2019 Free Software Foundation, Inc.
++
++   This file is part of GDB.
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
++
++#include "arch-utils.h"
++#include "frame.h"
++#include "gdbcore.h"
++#include "extract-store-integer.h"
++#include "regcache.h"
++#include "osabi.h"
++#include "regset.h"
++#include "target.h"
++#include "gdbsupport/x86-xstate.h"
++
++#include <string.h>
++
++#include "amd64-tdep.h"
++#include "dfly-tdep.h"
++#include "solib-svr4.h"
++
++/* DragonFly's sigcode calls the handler, loads &sf_uc, and pushes a
++   dummy return address before invoking sigreturn.  Match the code
++   even when the native sigtramp sysctl is unavailable (e.g. in cores).
++   The four bytes of the syscall number are not needed for the match.  */
++
++static const gdb_byte dfly_sigcode[] =
++{
++  0xff, 0x14, 0x24,			/* call *(%rsp) */
++  0x48, 0x8d, 0x7c, 0x24, 0x40,	/* lea 64(%rsp), %rdi */
++  0x6a, 0x00,				/* pushq $0 */
++  0x48, 0xc7, 0xc0, 0, 0, 0, 0,	/* movq $SYS_sigreturn, %rax */
++  0x0f, 0x05,				/* syscall */
++  0xf4, 0xeb, 0xfd,			/* hlt; jmp back to hlt */
++};
++
++static std::optional<unsigned int>
++amd64dfly_sigtramp_offset (const frame_info_ptr &this_frame)
++{
++  CORE_ADDR pc = get_frame_pc (this_frame);
++  if (target_has_execution () && amd64dfly_sigtramp_start_addr != 0
++      && pc >= amd64dfly_sigtramp_start_addr
++      && pc < amd64dfly_sigtramp_end_addr)
++    return pc - amd64dfly_sigtramp_start_addr;
++
++  for (unsigned int offset : {0, 3, 8, 10, 17, 19, 20})
++    {
++      gdb_byte buf[sizeof (dfly_sigcode)];
++      if (pc >= offset
++	  && safe_frame_unwind_memory (this_frame, pc - offset, buf)
++	  && memcmp (buf, dfly_sigcode, 13) == 0
++	  && memcmp (buf + 17, dfly_sigcode + 17, sizeof (buf) - 17) == 0)
++	return offset;
++    }
++  return {};
++}
++
++static int
++amd64dfly_sigtramp_p (const frame_info_ptr &this_frame)
++{
++  return amd64dfly_sigtramp_offset (this_frame).has_value ();
++}
++
++/* Return the address of sf_uc.uc_mcontext, not struct sigcontext.  */
++
++static CORE_ADDR
++amd64dfly_sigcontext_addr (const frame_info_ptr &this_frame)
++{
++  CORE_ADDR sp = get_frame_register_unsigned (this_frame, AMD64_RSP_REGNUM);
++  if (amd64dfly_sigtramp_offset (this_frame).value_or (0) >= 10)
++    sp += 8;
++  return sp + 64 + 64;
++}
++
++/* Mapping between the general-purpose registers in `struct reg'
++   format and GDB's register cache layout.
++
++   Note that some registers are 32-bit, but since we're little-endian
++   we get away with that.  */
++
++/* From <machine/reg.h>.  */
++static int amd64dfly_r_reg_offset[] =
++{
++  6 * 8,			/* %rax */
++  7 * 8,			/* %rbx */
++  3 * 8,			/* %rcx */
++  2 * 8,			/* %rdx */
++  1 * 8,			/* %rsi */
++  0 * 8,			/* %rdi */
++  8 * 8,			/* %rbp */
++  23 * 8,			/* %rsp */
++  4 * 8,			/* %r8 ... */
++  5 * 8,
++  9 * 8,
++  10 * 8,
++  11 * 8,
++  12 * 8,
++  13 * 8,
++  14 * 8,			/* ... %r15 */
++  20 * 8,			/* %rip */
++  22 * 8,			/* %eflags */
++  21 * 8,			/* %cs */
++  24 * 8,			/* %ss */
++  -1,				/* %ds */
++  -1,				/* %es */
++  -1,				/* %fs */
++  -1				/* %gs */
++};
++
++/* Location of the signal trampoline.  */
++CORE_ADDR amd64dfly_sigtramp_start_addr;
++CORE_ADDR amd64dfly_sigtramp_end_addr;
++
++/* From mcontext_t in DragonFly's <machine/ucontext.h>.  */
++static int amd64dfly_sc_reg_offset[] =
++{
++  8 + 6 * 8,			/* %rax */
++  8 + 7 * 8,			/* %rbx */
++  8 + 3 * 8,			/* %rcx */
++  8 + 2 * 8,			/* %rdx */
++  8 + 1 * 8,			/* %rsi */
++  8 + 0 * 8,			/* %rdi */
++  8 + 8 * 8,			/* %rbp */
++  8 + 23 * 8,			/* %rsp */
++  8 + 4 * 8,			/* %r8 ... */
++  8 + 5 * 8,
++  8 + 9 * 8,
++  8 + 10 * 8,
++  8 + 11 * 8,
++  8 + 12 * 8,
++  8 + 13 * 8,
++  8 + 14 * 8,			/* ... %r15 */
++  8 + 20 * 8,			/* %rip */
++  8 + 22 * 8,			/* %eflags */
++  8 + 21 * 8,			/* %cs */
++  8 + 24 * 8,			/* %ss */
++  -1,				/* %ds */
++  -1,				/* %es */
++  -1,				/* %fs */
++  -1				/* %gs */
++};
++
++static void
++amd64dfly_init_abi (struct gdbarch_info info, struct gdbarch *gdbarch)
++{
++  i386_gdbarch_tdep *tdep = gdbarch_tdep<i386_gdbarch_tdep> (gdbarch);
++
++  /* Generic DragonFly support. */
++  dfly_init_abi (info, gdbarch);
++
++  /* Obviously DragonFly is BSD-based.  */
++  i386bsd_init_abi (info, gdbarch);
++
++  tdep->gregset_reg_offset = amd64dfly_r_reg_offset;
++  tdep->gregset_num_regs = ARRAY_SIZE (amd64dfly_r_reg_offset);
++  tdep->sizeof_gregset = 25 * 8;
++
++  amd64_init_abi (info, gdbarch,
++		  amd64_target_description (X86_XSTATE_SSE_MASK, true));
++
++  tdep->sigtramp_start = 0;
++  tdep->sigtramp_end = 0;
++  tdep->sigtramp_p = amd64dfly_sigtramp_p;
++  tdep->sigcontext_addr = amd64dfly_sigcontext_addr;
++  tdep->sc_reg_offset = amd64dfly_sc_reg_offset;
++  tdep->sc_num_regs = ARRAY_SIZE (amd64dfly_sc_reg_offset);
++
++  /* DragonFly uses SVR4-style shared libraries.  */
++  set_solib_svr4_ops (gdbarch, make_svr4_lp64_solib_ops);
++
++  set_gdbarch_fetch_tls_load_module_address (gdbarch,
++					     svr4_fetch_objfile_link_map);
++}
++
++INIT_GDB_FILE (amd64dfly_tdep)
++{
++  gdbarch_register_osabi (bfd_arch_i386, bfd_mach_x86_64,
++			  GDB_OSABI_DRAGONFLY, amd64dfly_init_abi);
++}
+--- /dev/null
++++ gdb/dfly-nat.c
+@@ -0,0 +1,105 @@
++/* Native-dependent code for DragonFly.
++
++   Copyright (C) 2002-2023 Free Software Foundation, Inc.
++
++   This file is part of GDB.
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
++
++#include "inferior.h"
++#include <sys/types.h>
++#include <sys/sysctl.h>
++#include "gdbsupport/filestuff.h"
++#include "gdbsupport/scope-exit.h"
++#include "dfly-nat.h"
++
++/* Return the name of a file that can be opened to get the symbols for
++   the child process identified by PID.  */
++
++const char *
++dfly_nat_target::pid_to_exec_file (int pid)
++{
++  ssize_t len;
++  static char buf[PATH_MAX];
++  char name[PATH_MAX];
++
++#ifdef KERN_PROC_PATHNAME
++  size_t buflen;
++  int mib[4];
++
++  mib[0] = CTL_KERN;
++  mib[1] = KERN_PROC;
++  mib[2] = KERN_PROC_PATHNAME;
++  mib[3] = pid;
++  buflen = sizeof buf;
++  if (sysctl (mib, 4, buf, &buflen, NULL, 0) == 0)
++    /* The kern.proc.pathname.<pid> sysctl returns a length of zero
++       for processes without an associated executable such as kernel
++       processes.  */
++    return buflen == 0 ? NULL : buf;
++#endif
++
++  xsnprintf (name, PATH_MAX, "/proc/%d/exe", pid);
++  len = readlink (name, buf, PATH_MAX - 1);
++  if (len != -1)
++    {
++      buf[len] = '\0';
++      return buf;
++    }
++
++  return NULL;
++}
++
++/* The DragonFly procfs map has six leading fields followed by more
++   metadata and an optional path.  Read full lines so long paths cannot
++   cause the next mapping to be mistaken for a malformed line.  */
++
++bool
++dfly_nat_target::find_memory_regions (find_memory_region_ftype func)
++{
++  const int pid = inferior_ptid.pid ();
++  std::string filename = string_printf ("/proc/%d/map", pid);
++  gdb_file_up mapfile (fopen (filename.c_str (), "r"));
++  if (mapfile == nullptr)
++    perror_with_name (string_printf (_("Couldn't open %s (is procfs mounted?)"),
++				     filename.c_str ()).c_str ());
++
++  char *line = nullptr;
++  size_t capacity = 0;
++  SCOPE_EXIT { free (line); };
++  for (;;)
++    {
++      ssize_t n = getline (&line, &capacity, mapfile.get ());
++      if (n < 0)
++	{
++	  if (!feof (mapfile.get ()) || ferror (mapfile.get ()))
++	    perror_with_name (filename.c_str ());
++	  return true;
++	}
++      unsigned long start, end;
++      char prot[5] = {};
++      if (sscanf (line, "%lx %lx %*s %*s %*s %4s", &start, &end, prot) != 3
++	  || end <= start || strlen (prot) != 3
++	  || (prot[0] != 'r' && prot[0] != '-')
++	  || (prot[1] != 'w' && prot[1] != '-')
++	  || (prot[2] != 'x' && prot[2] != '-'))
++	error (_("Malformed mapping in %s"), filename.c_str ());
++
++      /* Do not ask gcore to fetch bytes from unreadable mappings.  */
++      if (prot[0] == 'r'
++	  && !func (start, end - start, true, prot[1] == 'w', prot[2] == 'x',
++		    true, false, false))
++	return false;
++    }
++}
+--- /dev/null
++++ gdb/dfly-nat.h
+@@ -0,0 +1,36 @@
++/* Native-dependent code for DragonFly.
++
++   Copyright (C) 2004-2023 Free Software Foundation, Inc.
++
++   This file is part of GDB.
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
++
++#ifndef DFLY_NAT_H
++#define DFLY_NAT_H
++
++#include "inf-ptrace.h"
++#include <sys/user.h>
++
++/* A prototype DragonFly target. */
++
++class dfly_nat_target : public inf_ptrace_target
++{
++public:
++  const char *pid_to_exec_file (int pid) override;
++
++  bool find_memory_regions (find_memory_region_ftype func) override;
++};
++
++#endif /* dfly-nat.h */
+--- /dev/null
++++ gdb/dfly-tdep.c
+@@ -0,0 +1,312 @@
++/* Target-dependent code for DragonFly, architecture-independent.
++
++   Copyright (C) 2002-2023 Free Software Foundation, Inc.
++
++   This file is part of GDB.
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
++
++#include "arch-utils.h"
++#include "target.h"
++#include "dfly-tdep.h"
++#include "dfly-tdep.h"
++
++/* Values from DragonFly's <sys/signal.h>.  */
++
++enum
++  {
++    DRAGONFLY_SIGHUP = 1,
++    DRAGONFLY_SIGINT = 2,
++    DRAGONFLY_SIGQUIT = 3,
++    DRAGONFLY_SIGILL = 4,
++    DRAGONFLY_SIGTRAP = 5,
++    DRAGONFLY_SIGABRT = 6,
++    DRAGONFLY_SIGEMT = 7,
++    DRAGONFLY_SIGFPE = 8,
++    DRAGONFLY_SIGKILL = 9,
++    DRAGONFLY_SIGBUS = 10,
++    DRAGONFLY_SIGSEGV = 11,
++    DRAGONFLY_SIGSYS = 12,
++    DRAGONFLY_SIGPIPE = 13,
++    DRAGONFLY_SIGALRM = 14,
++    DRAGONFLY_SIGTERM = 15,
++    DRAGONFLY_SIGURG = 16,
++    DRAGONFLY_SIGSTOP = 17,
++    DRAGONFLY_SIGTSTP = 18,
++    DRAGONFLY_SIGCONT = 19,
++    DRAGONFLY_SIGCHLD = 20,
++    DRAGONFLY_SIGTTIN = 21,
++    DRAGONFLY_SIGTTOU = 22,
++    DRAGONFLY_SIGIO = 23,
++    DRAGONFLY_SIGXCPU = 24,
++    DRAGONFLY_SIGXFSZ = 25,
++    DRAGONFLY_SIGVTALRM = 26,
++    DRAGONFLY_SIGPROF = 27,
++    DRAGONFLY_SIGWINCH = 28,
++    DRAGONFLY_SIGINFO = 29,
++    DRAGONFLY_SIGUSR1 = 30,
++    DRAGONFLY_SIGUSR2 = 31,
++    DRAGONFLY_SIGTHR = 32,
++    DRAGONFLY_SIGCKPT = 33,
++    DRAGONFLY_SIGCKPTEXIT = 34,
++    DRAGONFLY_SIGRTMIN = 65,
++    DRAGONFLY_SIGRTMAX = 126,
++  };
++/* Implement the "gdb_signal_from_target" gdbarch method.  */
++
++static enum gdb_signal
++dfly_gdb_signal_from_target (struct gdbarch *gdbarch, int signal)
++{
++  if (signal >= DRAGONFLY_SIGRTMIN && signal <= DRAGONFLY_SIGRTMAX)
++    return (enum gdb_signal) (GDB_SIGNAL_REALTIME_65
++			      + signal - DRAGONFLY_SIGRTMIN);
++  if (signal == DRAGONFLY_SIGTHR)
++    return GDB_SIGNAL_LWP;
++
++  switch (signal)
++    {
++    case 0:
++      return GDB_SIGNAL_0;
++
++    case DRAGONFLY_SIGHUP:
++      return GDB_SIGNAL_HUP;
++
++    case DRAGONFLY_SIGINT:
++      return GDB_SIGNAL_INT;
++
++    case DRAGONFLY_SIGQUIT:
++      return GDB_SIGNAL_QUIT;
++
++    case DRAGONFLY_SIGILL:
++      return GDB_SIGNAL_ILL;
++
++    case DRAGONFLY_SIGTRAP:
++      return GDB_SIGNAL_TRAP;
++
++    case DRAGONFLY_SIGABRT:
++      return GDB_SIGNAL_ABRT;
++
++    case DRAGONFLY_SIGEMT:
++      return GDB_SIGNAL_EMT;
++
++    case DRAGONFLY_SIGFPE:
++      return GDB_SIGNAL_FPE;
++
++    case DRAGONFLY_SIGKILL:
++      return GDB_SIGNAL_KILL;
++
++    case DRAGONFLY_SIGBUS:
++      return GDB_SIGNAL_BUS;
++
++    case DRAGONFLY_SIGSEGV:
++      return GDB_SIGNAL_SEGV;
++
++    case DRAGONFLY_SIGSYS:
++      return GDB_SIGNAL_SYS;
++
++    case DRAGONFLY_SIGPIPE:
++      return GDB_SIGNAL_PIPE;
++
++    case DRAGONFLY_SIGALRM:
++      return GDB_SIGNAL_ALRM;
++
++    case DRAGONFLY_SIGTERM:
++      return GDB_SIGNAL_TERM;
++
++    case DRAGONFLY_SIGURG:
++      return GDB_SIGNAL_URG;
++
++    case DRAGONFLY_SIGSTOP:
++      return GDB_SIGNAL_STOP;
++
++    case DRAGONFLY_SIGTSTP:
++      return GDB_SIGNAL_TSTP;
++
++    case DRAGONFLY_SIGCONT:
++      return GDB_SIGNAL_CONT;
++
++    case DRAGONFLY_SIGCHLD:
++      return GDB_SIGNAL_CHLD;
++
++    case DRAGONFLY_SIGTTIN:
++      return GDB_SIGNAL_TTIN;
++
++    case DRAGONFLY_SIGTTOU:
++      return GDB_SIGNAL_TTOU;
++
++    case DRAGONFLY_SIGIO:
++      return GDB_SIGNAL_IO;
++
++    case DRAGONFLY_SIGXCPU:
++      return GDB_SIGNAL_XCPU;
++
++    case DRAGONFLY_SIGXFSZ:
++      return GDB_SIGNAL_XFSZ;
++
++    case DRAGONFLY_SIGVTALRM:
++      return GDB_SIGNAL_VTALRM;
++
++    case DRAGONFLY_SIGPROF:
++      return GDB_SIGNAL_PROF;
++
++    case DRAGONFLY_SIGWINCH:
++      return GDB_SIGNAL_WINCH;
++
++    case DRAGONFLY_SIGINFO:
++      return GDB_SIGNAL_INFO;
++
++    case DRAGONFLY_SIGUSR1:
++      return GDB_SIGNAL_USR1;
++
++    case DRAGONFLY_SIGUSR2:
++      return GDB_SIGNAL_USR2;
++
++    }
++
++  return GDB_SIGNAL_UNKNOWN;
++}
++
++/* Implement the "gdb_signal_to_target" gdbarch method.  */
++
++static int
++dfly_gdb_signal_to_target (struct gdbarch *gdbarch,
++               enum gdb_signal signal)
++{
++  if (signal >= GDB_SIGNAL_REALTIME_65 && signal <= GDB_SIGNAL_REALTIME_126)
++    return DRAGONFLY_SIGRTMIN + signal - GDB_SIGNAL_REALTIME_65;
++  if (signal == GDB_SIGNAL_LWP)
++    return DRAGONFLY_SIGTHR;
++
++  switch (signal)
++    {
++    case GDB_SIGNAL_0:
++      return 0;
++
++    case GDB_SIGNAL_HUP:
++      return DRAGONFLY_SIGHUP;
++
++    case GDB_SIGNAL_INT:
++      return DRAGONFLY_SIGINT;
++
++    case GDB_SIGNAL_QUIT:
++      return DRAGONFLY_SIGQUIT;
++
++    case GDB_SIGNAL_ILL:
++      return DRAGONFLY_SIGILL;
++
++    case GDB_SIGNAL_TRAP:
++      return DRAGONFLY_SIGTRAP;
++
++    case GDB_SIGNAL_ABRT:
++      return DRAGONFLY_SIGABRT;
++
++    case GDB_SIGNAL_EMT:
++      return DRAGONFLY_SIGEMT;
++
++    case GDB_SIGNAL_FPE:
++      return DRAGONFLY_SIGFPE;
++
++    case GDB_SIGNAL_KILL:
++      return DRAGONFLY_SIGKILL;
++
++    case GDB_SIGNAL_BUS:
++      return DRAGONFLY_SIGBUS;
++
++    case GDB_SIGNAL_SEGV:
++      return DRAGONFLY_SIGSEGV;
++
++    case GDB_SIGNAL_SYS:
++      return DRAGONFLY_SIGSYS;
++
++    case GDB_SIGNAL_PIPE:
++      return DRAGONFLY_SIGPIPE;
++
++    case GDB_SIGNAL_ALRM:
++      return DRAGONFLY_SIGALRM;
++
++    case GDB_SIGNAL_TERM:
++      return DRAGONFLY_SIGTERM;
++
++    case GDB_SIGNAL_URG:
++      return DRAGONFLY_SIGURG;
++
++    case GDB_SIGNAL_STOP:
++      return DRAGONFLY_SIGSTOP;
++
++    case GDB_SIGNAL_TSTP:
++      return DRAGONFLY_SIGTSTP;
++
++    case GDB_SIGNAL_CONT:
++      return DRAGONFLY_SIGCONT;
++
++    case GDB_SIGNAL_CHLD:
++      return DRAGONFLY_SIGCHLD;
++
++    case GDB_SIGNAL_TTIN:
++      return DRAGONFLY_SIGTTIN;
++
++    case GDB_SIGNAL_TTOU:
++      return DRAGONFLY_SIGTTOU;
++
++    case GDB_SIGNAL_IO:
++      return DRAGONFLY_SIGIO;
++
++    case GDB_SIGNAL_XCPU:
++      return DRAGONFLY_SIGXCPU;
++
++    case GDB_SIGNAL_XFSZ:
++      return DRAGONFLY_SIGXFSZ;
++
++    case GDB_SIGNAL_VTALRM:
++      return DRAGONFLY_SIGVTALRM;
++
++    case GDB_SIGNAL_PROF:
++      return DRAGONFLY_SIGPROF;
++
++    case GDB_SIGNAL_WINCH:
++      return DRAGONFLY_SIGWINCH;
++
++    case GDB_SIGNAL_INFO:
++      return DRAGONFLY_SIGINFO;
++
++    case GDB_SIGNAL_USR1:
++      return DRAGONFLY_SIGUSR1;
++
++    case GDB_SIGNAL_USR2:
++      return DRAGONFLY_SIGUSR2;
++
++    }
++
++  return -1;
++}
++
++/* DragonFly records the LWP ID, not the process ID, in PRSTATUS.  */
++
++static std::string
++dfly_core_pid_to_str (struct gdbarch *gdbarch, ptid_t ptid)
++{
++  if (ptid.lwp () != 0)
++    return string_printf ("LWP %ld", ptid.lwp ());
++  return normal_pid_to_str (ptid);
++}
++
++/* To be called from GDB_OSABI_DRAGONFLY handlers.  */
++
++void
++dfly_init_abi (struct gdbarch_info info, struct gdbarch *gdbarch)
++{
++  set_gdbarch_core_pid_to_str (gdbarch, dfly_core_pid_to_str);
++  set_gdbarch_gdb_signal_from_target (gdbarch, dfly_gdb_signal_from_target);
++  set_gdbarch_gdb_signal_to_target (gdbarch, dfly_gdb_signal_to_target);
++}
+--- /dev/null
++++ gdb/dfly-tdep.h
+@@ -0,0 +1,25 @@
++/* Target-dependent code for DragonFly, architecture independent.
++
++   Copyright (C) 2009-2023 Free Software Foundation, Inc.
++
++   This file is part of GDB.
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
++
++#ifndef DFLY_TDEP_H
++#define DFLY_TDEP_H
++
++extern void dfly_init_abi (struct gdbarch_info info, struct gdbarch *gdbarch);
++
++#endif /* DFLY_TDEP_H */
+--- gdb/Makefile.in.orig
++++ gdb/Makefile.in
+@@ -733,6 +733,7 @@ ALL_64_TARGET_OBS = \
+ 	alpha-tdep.o \
+ 	amd64-darwin-tdep.o \
+ 	amd64-dicos-tdep.o \
++	amd64-dfly-tdep.o \
+ 	amd64-fbsd-tdep.o \
+ 	amd64-gnu-tdep.o \
+ 	amd64-linux-tdep.o \
+@@ -812,6 +813,7 @@ ALL_TARGET_OBS = \
+ 	csky-linux-tdep.o \
+ 	csky-tdep.o \
+ 	dicos-tdep.o \
++	dfly-tdep.o \
+ 	fbsd-tdep.o \
+ 	frv-linux-tdep.o \
+ 	frv-tdep.o \
+@@ -1440,6 +1442,8 @@ HFILES_NO_SRCDIR = \
+ 	extension-priv.h \
+ 	extract-store-integer.h \
+ 	f-array-walker.h \
++	dfly-nat.h \
++	dfly-tdep.h \
+ 	fbsd-nat.h \
+ 	fbsd-tdep.h \
+ 	f-exp.h \
+--- gdb/aarch64-linux-tdep.c.orig
++++ gdb/aarch64-linux-tdep.c
+@@ -2679,14 +2679,14 @@ aarch64_linux_report_signal_info (struct gdbarch *gdba
+     return;
+ 
+   CORE_ADDR fault_addr = 0;
+-  long si_code = 0, si_errno = 0;
++  long sig_code = 0, sig_errno = 0;
+ 
+   try
+     {
+       /* Sigcode tells us if the segfault is actually a memory tag
+ 	 violation.  */
+-      si_code = parse_and_eval_long ("$_siginfo.si_code");
+-      si_errno = parse_and_eval_long ("$_siginfo.si_errno");
++      sig_code = parse_and_eval_long ("$_siginfo.si_code");
++      sig_errno = parse_and_eval_long ("$_siginfo.si_errno");
+ 
+       fault_addr
+ 	= parse_and_eval_long ("$_siginfo._sifields._sigfault.si_addr");
+@@ -2699,9 +2699,9 @@ aarch64_linux_report_signal_info (struct gdbarch *gdba
+ 
+   const char *meaning;
+ 
+-  if (si_code == AARCH64_SEGV_MTEAERR || si_code == AARCH64_SEGV_MTESERR)
++  if (sig_code == AARCH64_SEGV_MTEAERR || sig_code == AARCH64_SEGV_MTESERR)
+     meaning = _("Memory tag violation");
+-  else if (si_code == AARCH64_SEGV_CPERR && si_errno == 0)
++  else if (sig_code == AARCH64_SEGV_CPERR && sig_errno == 0)
+     meaning = _("Guarded Control Stack error");
+   else
+     return;
+@@ -2711,7 +2711,7 @@ aarch64_linux_report_signal_info (struct gdbarch *gdba
+   uiout->field_string ("sigcode-meaning", meaning);
+ 
+   /* For synchronous faults, show additional information.  */
+-  if (si_code == AARCH64_SEGV_MTESERR)
++  if (sig_code == AARCH64_SEGV_MTESERR)
+     {
+       uiout->text (_(" while accessing address "));
+       uiout->field_core_addr ("fault-addr", gdbarch, fault_addr);
+@@ -2734,7 +2734,7 @@ aarch64_linux_report_signal_info (struct gdbarch *gdba
+ 	  uiout->field_string ("logical-tag", hex_string (ltag));
+ 	}
+     }
+-  else if (si_code != AARCH64_SEGV_CPERR)
++  else if (sig_code != AARCH64_SEGV_CPERR)
+     {
+       uiout->text ("\n");
+       uiout->text (_("Fault address unavailable"));
+--- gdb/amd64-tdep.h.orig
++++ gdb/amd64-tdep.h
+@@ -151,4 +151,8 @@ extern int amd64nbsd_r_reg_offset[];
+ /* Variables exported from amd64-obsd-tdep.c.  */
+ extern int amd64obsd_r_reg_offset[];
+ 
++/* Variables exported from amd64-dfly-tdep.c.  */
++extern CORE_ADDR amd64dfly_sigtramp_start_addr;
++extern CORE_ADDR amd64dfly_sigtramp_end_addr;
++
+ #endif /* GDB_AMD64_TDEP_H */
+--- gdb/arch-utils.c.orig
++++ gdb/arch-utils.c
+@@ -687,6 +687,13 @@ initialize_current_architecture (void)
+ {
+   arches = gdbarch_printable_names ();
+ 
++#ifdef GDB_OSABI_DEFAULT
++  /* BFD's default x86 architecture is i386, but DragonFly supports
++     only amd64.  Start in that mode even before loading a file.  */
++  if (GDB_OSABI_DEFAULT == GDB_OSABI_DRAGONFLY)
++    default_bfd_arch = bfd_scan_arch ("i386:x86-64");
++#endif
++
+   /* Find a default architecture.  */
+   if (default_bfd_arch == NULL)
+     {
+--- gdb/configure.host.orig
++++ gdb/configure.host
+@@ -180,6 +180,7 @@ vax-*-netbsd* | vax-*-knetbsd*-gnu)
+ vax-*-openbsd*)		gdb_host=obsd ;;
+ 
+ x86_64-*-linux*)	gdb_host=linux64 ;;
++x86_64-*-dragonfly*)	gdb_host=dfly64 ;;
+ x86_64-*-freebsd* | x86_64-*-kfreebsd*-gnu)
+ 			gdb_host=fbsd64 ;;
+ x86_64-*-netbsd* | x86_64-*-knetbsd*-gnu)
+--- gdb/configure.nat.orig
++++ gdb/configure.nat
+@@ -62,6 +62,10 @@ case ${gdb_host} in
+ 	NAT_CDEPS='$(srcdir)/proc-service.list'
+ 	LOADLIBES='-ldl $(RDYNAMIC)'
+ 	;;
++    dfly*)
++	NATDEPFILES='fork-child.o nat/fork-inferior.o inf-ptrace.o dfly-nat.o'
++	HAVE_NATIVE_GCORE_HOST=1
++	;;
+     fbsd*)
+ 	NATDEPFILES='fork-child.o nat/fork-inferior.o inf-ptrace.o fbsd-nat.o'
+ 	HAVE_NATIVE_GCORE_HOST=1
+@@ -203,6 +207,16 @@ case ${gdb_host} in
+ 		NATDEPFILES="${NATDEPFILES} amd64-nat.o \
+ 		amd64-fbsd-nat.o bsd-kvm.o x86-nat.o nat/x86-dregs.o \
+ 		nat/x86-xstate.o x86-bsd-nat.o x86-fbsd-nat.o"
++		;;
++	esac
++	;;
++    dfly64)
++	case ${gdb_host_cpu} in
++	    i386)
++		# Host: DragonFly/amd64
++		NATDEPFILES="${NATDEPFILES} amd64-nat.o amd64-bsd-nat.o \
++		amd64-dfly-nat.o x86-nat.o nat/x86-dregs.o \
++		x86-bsd-nat.o"
+ 		;;
+ 	esac
+ 	;;
+--- gdb/configure.tgt.orig
++++ gdb/configure.tgt
+@@ -122,6 +122,8 @@ esac
+ # 2. Get the objects per os in $TARG.
+ 
+ case "${targ}" in
++*-*-dragonfly*)
++	os_obs="dfly-tdep.o solib-svr4.o";;
+ *-*-freebsd* | *-*-kfreebsd*-gnu)
+ 	os_obs="fbsd-tdep.o solib-svr4.o";;
+ *-*-netbsd* | *-*-knetbsd*-gnu)
+@@ -734,6 +736,10 @@ x86_64-*-linux*)
+ 			arch/i386-linux-tdesc.o arch/amd64-linux-tdesc.o \
+ 			arch/x86-linux-tdesc-features.o"
+ 	;;
++x86_64-*-dragonfly*)
++	# Target: DragonFly/amd64
++	gdb_target_obs="amd64-dfly-tdep.o ${i386_tobjs} i386-bsd-tdep.o"
++	;;
+ x86_64-*-freebsd* | x86_64-*-kfreebsd*-gnu)
+ 	# Target: FreeBSD/amd64
+ 	gdb_target_obs="amd64-fbsd-tdep.o ${i386_tobjs} \
+@@ -816,6 +822,8 @@ fi
+ # map target onto default OS ABI
+ 
+ case "${targ}" in
++*-*-dragonfly*)
++		gdb_osabi=GDB_OSABI_DRAGONFLY ;;
+ *-*-freebsd* | *-*-kfreebsd*-gnu)
+ 		gdb_osabi=GDB_OSABI_FREEBSD ;;
+ *-*-linux* | *-*-uclinux*)
+--- gdb/gdb_wchar.h.orig
++++ gdb/gdb_wchar.h
+@@ -61,7 +61,8 @@
+    iconvlist.  */
+ #if defined (HAVE_ICONV) && defined (HAVE_BTOWC) \
+   && (defined (__STDC_ISO_10646__) \
+-      || (defined (_LIBICONV_VERSION) && _LIBICONV_VERSION >= 0x108) \
++      || (!defined (LIBICONV_PLUG) && defined (_LIBICONV_VERSION) \
++	  && _LIBICONV_VERSION >= 0x108) \
+       || (defined (__sun__) && defined (__svr4__)))
+ 
+ using gdb_wchar_t = wchar_t;
+@@ -97,7 +98,8 @@ using gdb_wint_t = wint_t;
+ #define INTERMEDIATE_ENCODING intermediate_encoding ()
+ const char *intermediate_encoding (void);
+ 
+-#elif defined (_LIBICONV_VERSION) && _LIBICONV_VERSION >= 0x108
++#elif !defined (LIBICONV_PLUG) && defined (_LIBICONV_VERSION) \
++  && _LIBICONV_VERSION >= 0x108
+ #define INTERMEDIATE_ENCODING "wchar_t"
+ #else
+ /* This shouldn't happen, because the earlier #if should have filtered
+--- gdb/osabi.c.orig
++++ gdb/osabi.c
+@@ -427,6 +427,15 @@ generic_elf_osabi_sniff_abi_tag_sections (bfd *abfd, a
+ 	  return;
+ 	}
+ 
++      /* DragonFly.  */
++      if (check_note (abfd, sect, note, &sectsize, "DragonFly", 4,
++		      NT_DRAGONFLY_ABI_TAG))
++	{
++	  /* There is no need to check the version yet.  */
++	  *osabi = GDB_OSABI_DRAGONFLY;
++	  return;
++	}
++
+       /* FreeBSD.  */
+       if (check_note (abfd, sect, note, &sectsize, "FreeBSD", 4,
+ 		      NT_FREEBSD_ABI_TAG))
+@@ -473,6 +482,10 @@ generic_elf_osabi_sniffer (bfd *abfd)
+   enum gdb_osabi osabi = GDB_OSABI_UNKNOWN;
+ 
+   elfosabi = elf_elfheader (abfd)->e_ident[EI_OSABI];
++
++  if (elfosabi == ELFOSABI_NONE && bfd_get_format (abfd) == bfd_core
++      && bfd_get_section_by_name (abfd, ".note.dragonfly-core") != nullptr)
++    return GDB_OSABI_DRAGONFLY;
+ 
+   switch (elfosabi)
+     {
+--- gdb/sparc64-linux-tdep.c.orig
++++ gdb/sparc64-linux-tdep.c
+@@ -130,14 +130,14 @@ sparc64_linux_report_signal_info (struct gdbarch *gdba
+     return;
+ 
+   CORE_ADDR addr = 0;
+-  long si_code = 0;
++  long sig_code = 0;
+ 
+   try
+     {
+       /* Evaluate si_code to see if the segfault is ADI related.  */
+-      si_code = parse_and_eval_long ("$_siginfo.si_code\n");
++      sig_code = parse_and_eval_long ("$_siginfo.si_code\n");
+ 
+-      if (si_code >= SEGV_ACCADI && si_code <= SEGV_ADIPERR)
++      if (sig_code >= SEGV_ACCADI && sig_code <= SEGV_ADIPERR)
+ 	addr = parse_and_eval_long ("$_siginfo._sifields._sigfault.si_addr");
+     }
+   catch (const gdb_exception_error &exception)
+@@ -146,7 +146,7 @@ sparc64_linux_report_signal_info (struct gdbarch *gdba
+     }
+ 
+   /* Print out ADI event based on sig_code value */
+-  switch (si_code)
++  switch (sig_code)
+     {
+     case SEGV_ACCADI:	/* adi not enabled */
+       uiout->text ("\n");
+--- bfd/elf.c.orig
++++ bfd/elf.c
+@@ -11864,6 +11864,40 @@ elfcore_grok_solaris_note_impl (bfd *abfd, Elf_Interna
+   return true;
+ }
+ 
++/* DragonFly/amd64 writes unbranded ELF cores with "CORE" notes.  Use
++   the target's versioned wire layout rather than the host's procfs.h.
++   The PRSTATUS fields match the BSD layout but the gregset has 25
++   64-bit slots and the note owner is not "FreeBSD".  */
++
++static bool
++elfcore_dragonfly_note_p (bfd *abfd, Elf_Internal_Note *note)
++{
++  const Elf_Internal_Ehdr *ehdr = elf_elfheader (abfd);
++  const bfd_byte *desc = (const bfd_byte *) note->descdata;
++
++  if (note->namesz != 5 || memcmp (note->namedata, "CORE", 5) != 0
++      || ehdr->e_ident[EI_OSABI] != ELFOSABI_NONE
++      || ehdr->e_ident[EI_CLASS] != ELFCLASS64
++      || ehdr->e_ident[EI_DATA] != ELFDATA2LSB
++      || ehdr->e_type != ET_CORE
++      || ehdr->e_machine != EM_X86_64)
++    return false;
++
++  if (note->type == NT_PRSTATUS && note->descsz == 248)
++    return (bfd_h_get_32 (abfd, desc) == 1
++	    && bfd_h_get_64 (abfd, desc + 8) == 248
++	    && bfd_h_get_64 (abfd, desc + 16) == 200
++	    && bfd_h_get_64 (abfd, desc + 24) == 512
++	    && bfd_h_get_32 (abfd, desc + 40) > 0
++	    && bfd_h_get_32 (abfd, desc + 40) <= INT_MAX);
++
++  if (note->type == NT_PRPSINFO && note->descsz == 120)
++    return (bfd_h_get_32 (abfd, desc) == 1
++	    && bfd_h_get_64 (abfd, desc + 8) == 120);
++
++  return false;
++}
++
+ /* For name starting with "CORE" this may be either a Solaris
+    core file or a gdb-generated core file.  Do Solaris-specific
+    processing on selected note types first with
+@@ -11873,6 +11907,26 @@ elfcore_grok_solaris_note_impl (bfd *abfd, Elf_Interna
+ static bool
+ elfcore_grok_solaris_note (bfd *abfd, Elf_Internal_Note *note)
+ {
++  if (elfcore_dragonfly_note_p (abfd, note))
++    {
++      if (note->type == NT_PRPSINFO)
++	{
++	  elf_tdata (abfd)->core->program
++	    = _bfd_elfcore_strndup (abfd, note->descdata + 16, 17);
++	  elf_tdata (abfd)->core->command
++	    = _bfd_elfcore_strndup (abfd, note->descdata + 33, 81);
++	  return true;
++	}
++
++      /* A core's PRSTATUS identifies the ABI.  PRPSINFO alone does
++	 not.  Publish a single marker for GDB's OSABI sniffer.  */
++      if (bfd_get_section_by_name (abfd, ".note.dragonfly-core") == NULL
++	  && !elfcore_make_note_pseudosection (abfd, ".note.dragonfly-core",
++					      note))
++	return false;
++      return elfcore_grok_freebsd_prstatus (abfd, note);
++    }
++
+   if (!elfcore_grok_solaris_note_impl (abfd, note))
+     return false;
+ 
+--- gdbsupport/osabi.def.orig
++++ gdbsupport/osabi.def
+@@ -41,6 +41,7 @@ GDB_OSABI_DEF (LINUX, "GNU/Linux", "linux(-gnu[^-]*)?"
+ GDB_OSABI_DEF (FREEBSD, "FreeBSD", nullptr)
+ GDB_OSABI_DEF (NETBSD, "NetBSD", nullptr)
+ GDB_OSABI_DEF (OPENBSD, "OpenBSD", nullptr)
++GDB_OSABI_DEF (DRAGONFLY, "DragonFly", nullptr)
+ GDB_OSABI_DEF (WINCE, "WindowsCE", nullptr)
+ GDB_OSABI_DEF (GO32, "DJGPP", nullptr)
+ GDB_OSABI_DEF (CYGWIN, "Cygwin", nullptr)
