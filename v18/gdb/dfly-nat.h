@@ -31,6 +31,10 @@ public:
   const char *pid_to_exec_file (int pid) override;
 
   bool find_memory_regions (find_memory_region_ftype func) override;
+
+protected:
+  /* DragonFly has no ptrace process events to enable after startup.  */
+  void post_startup_inferior (ptid_t) override {}
 };
 
 #endif /* dfly-nat.h */

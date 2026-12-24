@@ -106,11 +106,9 @@ regenerate_patch ${MAIN_SUFFIX} patch-gdb__configure.tgt
 regenerate_patch ${MAIN_SUFFIX} patch-gdb__gdb_wchar.h
 regenerate_patch ${MAIN_SUFFIX} patch-gdb__osabi.c
 regenerate_patch ${MAIN_SUFFIX} patch-gdb__sparc64-linux-tdep.c
-
-reset_patch ${REST_SUFFIX}
 regenerate_patch ${MAIN_SUFFIX} patch-bfd__elf.c
 regenerate_patch ${MAIN_SUFFIX} patch-gdbsupport__osabi.def
-regenerate_patch ${REST_SUFFIX} patch-include__elf__common.h
+regenerate_patch ${MAIN_SUFFIX} patch-include__elf__common.h
 
 # copy to generated directory
 mkdir -p "${GENERATED_DIR}"

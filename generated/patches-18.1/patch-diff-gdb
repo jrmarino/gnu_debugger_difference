@@ -540,7 +540,7 @@
 +}
 --- /dev/null
 +++ gdb/dfly-nat.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,40 @@
 +/* Native-dependent code for DragonFly.
 +
 +   Copyright (C) 2004-2023 Free Software Foundation, Inc.
@@ -574,6 +574,10 @@
 +  const char *pid_to_exec_file (int pid) override;
 +
 +  bool find_memory_regions (find_memory_region_ftype func) override;
++
++protected:
++  /* DragonFly has no ptrace process events to enable after startup.  */
++  void post_startup_inferior (ptid_t) override {}
 +};
 +
 +#endif /* dfly-nat.h */
@@ -1255,3 +1259,13 @@
  GDB_OSABI_DEF (WINCE, "WindowsCE", nullptr)
  GDB_OSABI_DEF (GO32, "DJGPP", nullptr)
  GDB_OSABI_DEF (CYGWIN, "Cygwin", nullptr)
+--- include/elf/common.h.orig
++++ include/elf/common.h
+@@ -1101,6 +1101,7 @@
+ /* Values for FreeBSD .note.ABI-tag notes.  Note name is "FreeBSD".  */
+ 
+ #define NT_FREEBSD_ABI_TAG	1
++#define NT_DRAGONFLY_ABI_TAG	1
+ 
+ /* Values for FDO .note.package notes as defined on https://systemd.io/COREDUMP_PACKAGE_METADATA/  */
+ #define FDO_PACKAGING_METADATA	0xcafe1a7e
