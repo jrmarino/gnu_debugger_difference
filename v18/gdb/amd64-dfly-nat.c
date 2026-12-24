@@ -164,11 +164,21 @@ amd64_dfly_nat_target::make_corefile_notes (bfd *obfd, int *note_size)
   if (sysctl (mib, 4, nullptr, &len, nullptr, 0) == -1)
     perror_with_name (_("Couldn't enumerate DragonFly LWPs"));
   if (len != sizeof (kp))
-    error (_("DragonFly gcore requires a single-LWP inferior"));
+    error (_("DragonFly gcore: LWP size query for PID %d returned %zu bytes;"
+             " expected %zu for one kinfo_proc record"),
+           (int) pid, len, sizeof (kp));
   if (sysctl (mib, 4, &kp, &len, nullptr, 0) == -1)
     perror_with_name (_("Couldn't read DragonFly LWP information"));
-  if (len != sizeof (kp) || kp.kp_nthreads != 1 || kp.kp_lwp.kl_tid <= 0)
-    error (_("DragonFly gcore requires a single-LWP inferior"));
+  if (len != sizeof (kp))
+    error (_("DragonFly gcore: LWP data query for PID %d returned %zu bytes;"
+             " expected %zu for one kinfo_proc record"),
+           (int) pid, len, sizeof (kp));
+  if (kp.kp_nthreads != 1 || kp.kp_lwp.kl_tid <= 0)
+    error (_("DragonFly gcore: PID %d returned %zu bytes"
+             " (expected %zu), kp_nthreads=%d, kl_tid=%d;"
+             " expected one LWP with a positive thread ID"),
+           (int) pid, len, sizeof (kp), kp.kp_nthreads,
+           (int) kp.kp_lwp.kl_tid);
 
   warning (_("DragonFly gcore cannot honor MAP_NOCORE or MADV_NOCORE"));
 
