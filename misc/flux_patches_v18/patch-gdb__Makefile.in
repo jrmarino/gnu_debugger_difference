@@ -1,0 +1,27 @@
+--- gdb/Makefile.in.orig
++++ gdb/Makefile.in
+@@ -733,6 +733,7 @@
+ 	alpha-tdep.o \
+ 	amd64-darwin-tdep.o \
+ 	amd64-dicos-tdep.o \
++	amd64-dfly-tdep.o \
+ 	amd64-fbsd-tdep.o \
+ 	amd64-gnu-tdep.o \
+ 	amd64-linux-tdep.o \
+@@ -812,6 +813,7 @@
+ 	csky-linux-tdep.o \
+ 	csky-tdep.o \
+ 	dicos-tdep.o \
++	dfly-tdep.o \
+ 	fbsd-tdep.o \
+ 	frv-linux-tdep.o \
+ 	frv-tdep.o \
+@@ -1440,6 +1442,8 @@
+ 	extension-priv.h \
+ 	extract-store-integer.h \
+ 	f-array-walker.h \
++	dfly-nat.h \
++	dfly-tdep.h \
+ 	fbsd-nat.h \
+ 	fbsd-tdep.h \
+ 	f-exp.h \

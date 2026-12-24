@@ -1,0 +1,10 @@
+--- gdb/configure.host.orig
++++ gdb/configure.host
+@@ -180,6 +180,7 @@
+ vax-*-openbsd*)		gdb_host=obsd ;;
+ 
+ x86_64-*-linux*)	gdb_host=linux64 ;;
++x86_64-*-dragonfly*)	gdb_host=dfly64 ;;
+ x86_64-*-freebsd* | x86_64-*-kfreebsd*-gnu)
+ 			gdb_host=fbsd64 ;;
+ x86_64-*-netbsd* | x86_64-*-knetbsd*-gnu)
